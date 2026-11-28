@@ -24,7 +24,7 @@ mise exec -- gph --version
 Prebuilt archives are available for Linux x86-64 and ARM64 (GNU libc) and macOS
 on Apple Silicon. Replace `latest` with a version such as `0.3.2` to pin it.
 
-Or build from a source checkout with Rust 1.95 or newer:
+Or build from a source checkout with Rust 1.100 or newer:
 
 ```sh
 cargo install --locked --path .

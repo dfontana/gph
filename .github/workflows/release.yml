@@ -31,9 +31,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust (1.95 or newer)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: '1.100.1'
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
