@@ -835,10 +835,11 @@ mod tests {
         let marker = temporary_path('o');
         fs::write(&marker, "owned").unwrap();
         let artifact = OwnedArtifact::capture(&marker, ArtifactType::Regular).unwrap();
-        fs::remove_file(&marker).unwrap();
-        fs::write(&marker, "replacement").unwrap();
-        // A replacement at the same path has a different inode, so the daemon's
-        // cleanup must leave it untouched.
+        // Allocate the replacement while the original inode is still in use;
+        // unlinking first can let the filesystem reuse the original inode.
+        let replacement = marker.with_extension("replacement");
+        fs::write(&replacement, "replacement").unwrap();
+        fs::rename(&replacement, &marker).unwrap();
         artifact.remove();
         assert_eq!(fs::read_to_string(&marker).unwrap(), "replacement");
         fs::remove_file(marker).unwrap();
