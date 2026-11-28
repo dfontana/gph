@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn daemon_shutdown_cancels_an_idle_connected_client_promptly() {
-        let path = temporary_path("idle-client");
+        let path = temporary_path('i');
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let running = Arc::new(AtomicBool::new(true));
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn socket_is_private_to_the_current_user() {
-        let path = temporary_path("private-socket");
+        let path = temporary_path('p');
         let bound = bind_listener(&path).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -797,7 +797,7 @@ mod tests {
 
     #[test]
     fn stale_socket_cleanup_never_removes_a_regular_file() {
-        let path = temporary_path("regular-file");
+        let path = temporary_path('r');
         fs::write(&path, "do not remove").unwrap();
         assert!(matches!(
             bind_listener(&path),
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn daemon_lock_excludes_another_daemon_until_released() {
-        let socket = temporary_path("daemon-lock");
+        let socket = temporary_path('d');
         let first = DaemonLock::acquire(&socket).unwrap();
         assert!(matches!(
             DaemonLock::acquire(&socket),
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn cleanup_only_removes_artifacts_created_by_this_daemon() {
-        let marker = temporary_path("owned-artifact");
+        let marker = temporary_path('o');
         fs::write(&marker, "owned").unwrap();
         let artifact = OwnedArtifact::capture(&marker, ArtifactType::Regular).unwrap();
         fs::remove_file(&marker).unwrap();
@@ -901,11 +901,12 @@ mod tests {
         String::from_utf8(body).unwrap()
     }
 
-    fn temporary_path(name: &str) -> PathBuf {
+    fn temporary_path(kind: char) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("gph-lsp-{name}-{}-{nanos}", std::process::id()))
+        // Unix sockets have a short path limit that includes the temporary directory.
+        std::env::temp_dir().join(format!("gph-{kind}{:x}-{nanos:x}", std::process::id()))
     }
 }
