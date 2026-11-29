@@ -29,15 +29,15 @@ struct State {
 }
 
 impl State {
-    fn new(path: PathBuf, viewport_top: u16, viewport: Rect) -> Self {
-        Self {
+    fn new(path: PathBuf, viewport_top: u16, viewport: Rect) -> Result<Self, String> {
+        Ok(Self {
             path,
-            renderer: Renderer::new(),
+            renderer: Renderer::new()?,
             image: PreviewImage::new(),
             error: None,
             viewport_top,
             viewport,
-        }
+        })
     }
 
     fn refresh(&mut self, pane: Rect) {
@@ -86,8 +86,8 @@ pub fn run(path: PathBuf) -> Result<(), String> {
         .map_err(|error| format!("cannot determine terminal size: {error}"))?;
     let viewport = watch_viewport(viewport_top, width, height);
 
+    let mut state = State::new(source, viewport_top, viewport)?;
     let mut session = TerminalSession::fixed(viewport)?;
-    let mut state = State::new(source, viewport_top, viewport);
     let result = event_loop(session.terminal(), &mut state, &event_rx);
     let cleanup = session.cleanup(&mut state.image);
     combine(result, cleanup)

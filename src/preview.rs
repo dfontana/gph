@@ -68,16 +68,16 @@ struct LspPreviewState {
 }
 
 impl LspPreviewState {
-    fn new(export_dir: Option<PathBuf>) -> Self {
-        Self {
+    fn new(export_dir: Option<PathBuf>) -> Result<Self, String> {
+        Ok(Self {
             documents: BTreeMap::new(),
             sequence: 0,
-            renderer: Renderer::new(),
+            renderer: Renderer::new()?,
             image: PreviewImage::new(),
             render_error: None,
             export_dir,
             prompt: None,
-        }
+        })
     }
 
     fn apply(&mut self, event: PreviewEvent) -> bool {
@@ -299,7 +299,7 @@ pub fn run_source_preview(uri: String, source: String) -> Result<(), String> {
 
     // Keep the source open until the interactive viewer exits. Otherwise its receiver sees a
     // disconnected LSP event channel immediately after consuming the initial document.
-    let result = run_preview(LspPreviewState::new(None), receiver);
+    let result = run_preview(LspPreviewState::new(None)?, receiver);
     drop(updates);
     result
 }
@@ -308,7 +308,7 @@ pub fn run_source_preview(uri: String, source: String) -> Result<(), String> {
 pub fn run_lsp_preview(receiver: Receiver<PreviewEvent>) -> Result<(), String> {
     let export_dir = std::env::current_dir()
         .map_err(|error| format!("cannot determine the LSP launch directory: {error}"))?;
-    run_preview(LspPreviewState::new(Some(export_dir)), receiver)
+    run_preview(LspPreviewState::new(Some(export_dir))?, receiver)
 }
 
 fn run_preview(mut state: LspPreviewState, receiver: Receiver<PreviewEvent>) -> Result<(), String> {
@@ -546,7 +546,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root).unwrap();
         assert!(export_destination(&root, "../diagram.svg").is_err());
-        let mut state = LspPreviewState::new(Some(root.clone()));
+        let mut state = LspPreviewState::new(Some(root.clone())).unwrap();
         set_document(&mut state, "flowchart TD\nA[Old] --> B\n", 1);
         assert!(state.open_export_prompt());
         type_filename(&mut state, "diagram.svg");
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn lsp_preview_returns_to_another_client_when_the_latest_client_disconnects() {
-        let mut state = LspPreviewState::new(None);
+        let mut state = LspPreviewState::new(None).unwrap();
         state.apply(PreviewEvent::Set {
             client: 1,
             uri: "file:///first.mmd".to_string(),
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn lsp_preview_ignores_stale_document_versions() {
-        let mut state = LspPreviewState::new(None);
+        let mut state = LspPreviewState::new(None).unwrap();
         assert!(state.apply(PreviewEvent::Set {
             client: 1,
             uri: "file:///diagram.mmd".to_string(),
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn invalid_selected_document_never_reuses_another_documents_preview() {
-        let mut state = LspPreviewState::new(None);
+        let mut state = LspPreviewState::new(None).unwrap();
         state.apply(PreviewEvent::Set {
             client: 1,
             uri: "file:///a.mmd".to_string(),
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn invalid_selected_document_resizes_only_its_own_cached_preview() {
-        let mut state = LspPreviewState::new(None);
+        let mut state = LspPreviewState::new(None).unwrap();
         state.apply(PreviewEvent::Set {
             client: 1,
             uri: "file:///a.mmd".to_string(),

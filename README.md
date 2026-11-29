@@ -3,9 +3,10 @@
 `gph` is a small, Kitty-native Mermaid previewer. It uses
 [merman](https://github.com/Latias94/merman) for parsing, layout, SVG, and PNG
 rendering, watches source files for changes, shows a live Kitty image preview, and
-renders SVG, PNG, JPEG, and PDF files. Every output uses a Rosé Pine Dawn
-[merman host theme profile](https://github.com/Latias94/merman/blob/main/crates/merman/examples/example_12_host_theme_profile.rs),
-not custom CSS; their page backgrounds remain transparent for preview and exported images.
+renders SVG, PNG, JPEG, and PDF files. Every output uses a Rosé Pine Dawn palette
+through Merman's typed diagram theme, not custom CSS. The diagram canvas is
+transparent in SVG and PNG, including terminal previews. Native raster and PDF
+text rendering uses fonts available on the host.
 
 There is no custom diagram language in the CLI, manual node positioning, mouse
 interaction, or browser/Node runtime. Mermaid decides all layout. The binary
@@ -101,7 +102,7 @@ Omit `--out` to open the same full-screen interactive Kitty viewer used by
 defaults to `-`, so piped Mermaid can be rendered without an extra argument; a
 file can also be displayed with `gph render diagram.mmd`. The format is inferred
 from the `.svg`, `.png`, `.jpg`/`.jpeg`, or `.pdf` destination extension, or set
-explicitly with `--format`. PNG and JPEG file exports default to a 3x (300%) pixel
+explicitly with `--format`. PNG and JPEG file exports default to a 10x (1000%) pixel
 scale for sharper output; pass `--scale 1` for the previous 1x dimensions, or
 another finite positive factor. `--scale` applies only to PNG and JPEG files,
 while SVG and PDF remain vector exports. Failed rendering never writes the output.

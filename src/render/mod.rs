@@ -9,59 +9,34 @@ use std::sync::{
 };
 
 use clap::ValueEnum;
-use merman::render::{
-    HeadlessRenderer, HostThemeAppearance, HostThemeOutput, HostThemeProfile, HostThemeRoles,
-    HostThemeRootBackground,
-    raster::{RasterOptions, svg_raster_plan, svg_to_png},
+use merman::{
+    OperationControl, ParseOptions, RenderOutput, RenderRequest, SvgRequest,
+    diagram_theme::DiagramTheme,
+    model::runtime::RuntimePolicy,
+    svg::{
+        SvgPipeline,
+        export::{RasterOptions, RasterSizeLimit, svg_raster_plan},
+    },
 };
+
+mod theme;
 
 const PREVIEW_DIAGRAM_ID: &str = "gph-preview";
 /// Default device-pixel scale for file PNG and JPEG exports.
 const DEFAULT_FILE_RASTER_SCALE: f32 = 10.0;
+/// Keep gph's existing 8192px side and 64M-pixel allocation ceilings. Merman 0.11's
+/// default is 4096px, which would shrink ordinary 10x file exports.
+const MAX_SIDE: u32 = 8192;
+fn raster_options() -> RasterOptions {
+    RasterOptions::default().with_size_limit(RasterSizeLimit::new(
+        Some(MAX_SIDE),
+        Some(MAX_SIDE),
+        Some(u64::from(MAX_SIDE).pow(2)),
+    ))
+}
+
 /// Clear space between a fitted preview diagram and the edge of its viewport.
 const PREVIEW_EDGE_PADDING: u32 = 15;
-
-/// Rosé Pine Dawn palette roles used across every renderer-owned output path.
-///
-/// This is a merman host theme profile rather than custom CSS: merman expands its semantic roles
-/// into the per-diagram Mermaid configuration and carries its raster-safe output pipeline with the
-/// renderer.
-fn rose_pine_dawn_theme() -> HostThemeProfile {
-    let mut output = HostThemeOutput::resvg_safe_editor();
-    output.root_background = HostThemeRootBackground::Color("transparent".to_string());
-
-    HostThemeProfile::builder()
-        .appearance(HostThemeAppearance::Light)
-        .roles(HostThemeRoles {
-            canvas: Some("#faf4ed".to_string()),
-            surface: Some("#fffaf3".to_string()),
-            surface_alt: Some("#f2e9e1".to_string()),
-            surface_muted: Some("#f4ede8".to_string()),
-            text: Some("#575279".to_string()),
-            subtle_text: Some("#797593".to_string()),
-            border: Some("#cecacd".to_string()),
-            line: Some("#286983".to_string()),
-            edge_label_background: Some("#faf4ed".to_string()),
-            cluster_background: Some("#f2e9e1".to_string()),
-            cluster_border: Some("#dfdad9".to_string()),
-            note_background: Some("#f4ede8".to_string()),
-            note_border: Some("#ea9d34".to_string()),
-            note_text: Some("#575279".to_string()),
-            actor_background: Some("#f2e9e1".to_string()),
-            actor_border: Some("#cecacd".to_string()),
-            actor_text: Some("#575279".to_string()),
-            activation_background: Some("#f4ede8".to_string()),
-            activation_border: Some("#cecacd".to_string()),
-            error: Some("#b4637a".to_string()),
-            warning: Some("#ea9d34".to_string()),
-            success: Some("#56949f".to_string()),
-        })
-        .series_palette([
-            "#286983", "#56949f", "#ea9d34", "#907aa9", "#d7827e", "#b4637a",
-        ])
-        .output(output)
-        .build()
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
@@ -106,7 +81,7 @@ pub fn export(
     if scale.is_some() && matches!(format, OutputFormat::Svg | OutputFormat::Pdf) {
         return Err("--scale only applies to PNG and JPEG file exports".to_string());
     }
-    let renderer = Renderer::new();
+    let renderer = Renderer::new()?;
     let scale = scale.unwrap_or(DEFAULT_FILE_RASTER_SCALE);
     let bytes = match format {
         OutputFormat::Svg => renderer.svg(source)?.into_bytes(),
@@ -123,55 +98,60 @@ static SVG_PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
 
 /// The sole boundary between gph and Mermaid parsing, layout, and rendering.
 pub struct Renderer {
-    inner: HeadlessRenderer,
-}
-
-impl Default for Renderer {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: merman::Renderer,
+    theme: DiagramTheme,
 }
 
 impl Renderer {
-    pub fn new() -> Self {
-        Self {
-            inner: HeadlessRenderer::new()
-                .with_strict_parsing()
-                .with_host_theme(&rose_pine_dawn_theme())
-                .with_diagram_id(PREVIEW_DIAGRAM_ID),
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            inner: merman::Renderer::new()
+                .with_runtime_policy(RuntimePolicy::try_native().map_err(render_error)?)
+                .with_parse_options(ParseOptions::strict()),
+            theme: theme::rose_pine_dawn().map_err(render_error)?,
+        })
+    }
+
+    /// Share one resvg-compatible document pipeline across exports and terminal previews.
+    fn document(&self, source: &str, id: String) -> Result<merman::RenderedDocument, String> {
+        let mut svg = SvgRequest {
+            pipeline: Some(SvgPipeline::resvg_safe()),
+            ..Default::default()
+        };
+        svg.options.diagram_id = Some(id);
+        let request = RenderRequest::document(strip_bom(source), OperationControl::new(), svg)
+            .with_theme(self.theme.clone());
+        match self.inner.render(request).map_err(render_error)? {
+            RenderOutput::Document(Some(doc)) => Ok(doc),
+            RenderOutput::Document(None) => {
+                Err("render failed: no Mermaid diagram detected".into())
+            }
+            _ => Err("render failed: unexpected Merman output".into()),
         }
     }
 
     pub fn svg(&self, source: &str) -> Result<String, String> {
-        self.inner
-            .clone()
-            .with_diagram_id(&next_svg_diagram_id())
-            .render_svg_sync(strip_bom(source))
-            .map_err(|error| format!("render failed: {error}"))?
-            .ok_or_else(|| "render failed: no Mermaid diagram detected".to_string())
+        Ok(self
+            .document(source, next_svg_diagram_id())?
+            .svg()
+            .to_owned())
     }
 
-    /// Rasterize `source` to fill a comfortably inset `width` x `height` preview, magnified by
-    /// `zoom`.
-    ///
-    /// The initial scale fits either small or oversized diagrams into the padded viewport.
-    /// Further magnification deliberately lets the diagram overflow so it can be panned.
+    /// Fit even small diagrams to the padded viewport; zoom may overflow it for panning.
     pub fn png(&self, source: &str, width: u32, height: u32, zoom: f32) -> Result<Vec<u8>, String> {
-        let svg = self
-            .inner
-            .render_svg_sync(strip_bom(source))
-            .map_err(|error| format!("render failed: {error}"))?
-            .ok_or_else(|| "render failed: no Mermaid diagram detected".to_string())?;
-        let plan = svg_raster_plan(&svg, &RasterOptions::default().with_unbounded_size())
-            .map_err(|error| format!("render failed: {error}"))?;
-        let options = RasterOptions::default().with_scale(preview_scale(
+        let doc = self.document(source, PREVIEW_DIAGRAM_ID.into())?;
+        let plan = svg_raster_plan(doc.sealed_svg(), &raster_options()).map_err(render_error)?;
+        // Use requested geometry, not the potentially allocation-limited output dimensions.
+        let options = raster_options().with_scale(preview_scale(
             plan.requested_width_px,
             plan.requested_height_px,
             width,
             height,
             zoom,
         ));
-        svg_to_png(&svg, &options).map_err(|error| format!("render failed: {error}"))
+        doc.export_png(&options, OperationControl::new())
+            .map(|out| out.into_bytes())
+            .map_err(render_error)
     }
 
     pub fn raster(&self, source: &str, format: RasterFormat) -> Result<Vec<u8>, String> {
@@ -184,38 +164,39 @@ impl Renderer {
         format: RasterFormat,
         scale: f32,
     ) -> Result<Vec<u8>, String> {
-        let options = RasterOptions::default().with_scale(scale);
-        self.raster_with_options(source, format, &options)
+        let doc = self.document(source, PREVIEW_DIAGRAM_ID.into())?;
+        let options = raster_options().with_scale(scale);
+        let control = OperationControl::new();
+        match format {
+            RasterFormat::Png => doc
+                .export_png(&options, control)
+                .map(|out| out.into_bytes()),
+            RasterFormat::Jpeg => doc
+                .export_jpeg(&options, control)
+                .map(|out| out.into_bytes()),
+            RasterFormat::Pdf => doc
+                .export_pdf(&Default::default(), control)
+                .map(|out| out.into_bytes()),
+        }
+        .map_err(render_error)
     }
+}
 
-    fn raster_with_options(
-        &self,
-        source: &str,
-        format: RasterFormat,
-        options: &RasterOptions,
-    ) -> Result<Vec<u8>, String> {
-        let rendered = match format {
-            RasterFormat::Png => self.inner.render_png_sync(strip_bom(source), options),
-            RasterFormat::Jpeg => self.inner.render_jpeg_sync(strip_bom(source), options),
-            RasterFormat::Pdf => self.inner.render_pdf_sync(strip_bom(source)),
-        };
-        rendered
-            .map_err(|error| format!("render failed: {error}"))?
-            .ok_or_else(|| "render failed: no Mermaid diagram detected".to_string())
-    }
+fn render_error(error: impl std::fmt::Display) -> String {
+    format!("render failed: {error}")
 }
 
 /// The scale that fills a padded preview viewport while preserving the diagram's aspect ratio.
 fn preview_scale(
-    diagram_width: u32,
-    diagram_height: u32,
+    diagram_width: f64,
+    diagram_height: f64,
     viewport_width: u32,
     viewport_height: u32,
     zoom: f32,
 ) -> f32 {
     let (fit_width, fit_height) = preview_fit_box(viewport_width, viewport_height);
-    let fit = (fit_width as f32 / diagram_width.max(1) as f32)
-        .min(fit_height as f32 / diagram_height.max(1) as f32);
+    let fit = ((f64::from(fit_width) / diagram_width.max(1.0))
+        .min(f64::from(fit_height) / diagram_height.max(1.0))) as f32;
     // Rounding a scale up can turn an exact fit into a one-pixel overflow.
     fit.next_down() * zoom.max(1.0)
 }
@@ -264,7 +245,7 @@ mod tests {
 
     #[test]
     fn renders_svg() {
-        let svg = Renderer::new().svg(FLOWCHART).unwrap();
+        let svg = Renderer::new().unwrap().svg(FLOWCHART).unwrap();
         assert!(svg.starts_with("<svg"), "{svg}");
         assert!(svg.contains("Start"));
     }
@@ -296,7 +277,7 @@ mod tests {
 
     #[test]
     fn svg_exports_have_unique_prefixed_definition_ids() {
-        let renderer = Renderer::new();
+        let renderer = Renderer::new().unwrap();
         let first = renderer.svg(FLOWCHART).unwrap();
         let second = renderer.svg(FLOWCHART).unwrap();
         let first_id = root_id(&first);
@@ -304,9 +285,16 @@ mod tests {
 
         assert_ne!(first_id, second_id);
         for (svg, id) in [(&first, first_id), (&second, second_id)] {
-            assert!(svg.contains(&format!("id=\"{id}-drop-shadow\"")));
-            assert!(svg.contains(&format!("id=\"{id}_flowchart-v2-pointEnd\"")));
-            assert!(svg.contains(&format!("url(#{id}_flowchart-v2-pointEnd)")));
+            // Definition spelling is Merman's; every local paint/marker URL must resolve
+            // inside its own diagram's namespace even when two exports share a page.
+            let mut marker = false;
+            for reference in svg.split("url(#").skip(1) {
+                let target = reference.split_once(')').unwrap().0;
+                assert!(target.starts_with(id), "{target}");
+                assert!(svg.contains(&format!("id=\"{target}\"")), "{target}");
+                marker |= target.contains("pointEnd");
+            }
+            assert!(marker);
         }
     }
 
@@ -326,16 +314,19 @@ mod tests {
 
     #[test]
     fn preview_scale_fills_the_padded_viewport_at_default_zoom() {
-        let scale = preview_scale(100, 200, 640, 480, 1.0);
+        let scale = preview_scale(100.0, 200.0, 640, 480, 1.0);
         assert!(scale > 2.24 && scale < 2.25);
         // The default fit enlarges small diagrams, while an explicit zoom still compounds it.
         assert!(scale > 1.0);
-        assert!((preview_scale(100, 200, 640, 480, 1.25) - scale * 1.25).abs() < f32::EPSILON);
+        assert!((preview_scale(100.0, 200.0, 640, 480, 1.25) - scale * 1.25).abs() < f32::EPSILON);
     }
 
     #[test]
     fn renders_png_for_preview() {
-        let png = Renderer::new().png(FLOWCHART, 640, 480, 1.0).unwrap();
+        let png = Renderer::new()
+            .unwrap()
+            .png(FLOWCHART, 640, 480, 1.0)
+            .unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let decoder = png::Decoder::new(std::io::Cursor::new(&png));
         let reader = decoder.read_info().unwrap();
@@ -345,18 +336,62 @@ mod tests {
 
     #[test]
     fn svg_uses_rose_pine_dawn_roles_with_a_transparent_background() {
-        let svg = Renderer::new().svg(FLOWCHART).unwrap();
+        let svg = Renderer::new().unwrap().svg(FLOWCHART).unwrap();
         let root = svg.split_once('>').expect("SVG root").0;
         assert!(root.starts_with("<svg "), "{root}");
         assert!(root.contains("style=\""), "{root}");
-        assert!(root.contains("background-color: transparent;"), "{root}");
+        assert!(root.contains("background-color:transparent"), "{root}");
         assert!(svg.contains("#575279"), "{svg}");
         assert!(svg.contains("#286983"), "{svg}");
     }
 
     #[test]
+    fn sequence_and_pie_use_dawn_roles() {
+        let renderer = Renderer::new().unwrap();
+        let seq = renderer
+            .svg("sequenceDiagram\n A->>+B: Hello\n Note over A,B: Dawn\n B-->>-A: Bye")
+            .unwrap();
+        assert!(seq.contains(".actor{stroke:#cecacd;fill:#f2e9e1"));
+        assert!(seq.contains(".note{stroke:#ea9d34;fill:#f4ede8"));
+        let pie = renderer
+            .svg("pie\n \"a\" : 1\n \"b\" : 2\n \"c\" : 3\n \"d\" : 4\n \"e\" : 5\n \"f\" : 6")
+            .unwrap();
+        for color in [
+            "#286983", "#56949f", "#ea9d34", "#907aa9", "#d7827e", "#b4637a",
+        ] {
+            assert!(
+                pie.contains(&format!("fill=\"{color}\"")),
+                "missing sector {color}"
+            );
+        }
+    }
+
+    #[test]
+    fn gantt_tasks_keep_dawn_status_colors() {
+        let source = "gantt\n dateFormat YYYY-MM-DD\n section Work\n Active :active, a, 2026-11-20, 1d\n Done :done, b, 2026-11-21, 1d\n Critical :crit, c, 2026-11-22, 1d";
+        let svg = Renderer::new().unwrap().svg(source).unwrap();
+        assert!(svg.contains("fill:#f4ede8;stroke:#286983"));
+        assert!(svg.contains("fill:#56949f;stroke:#56949f"));
+        assert!(svg.contains("fill:#b4637a;stroke:#b4637a"));
+        assert!(svg.contains(".today{fill:none;stroke:#ea9d34"));
+    }
+
+    #[test]
+    fn limits_requested_raster_size_before_encoding() {
+        let doc = Renderer::new()
+            .unwrap()
+            .document(FLOWCHART, PREVIEW_DIAGRAM_ID.into())
+            .unwrap();
+        let plan = svg_raster_plan(doc.sealed_svg(), &raster_options().with_scale(100.0)).unwrap();
+        assert!(plan.limited);
+        assert!(plan.requested_width_px > f64::from(MAX_SIDE));
+        assert_eq!(plan.width_px.max(plan.height_px), MAX_SIDE);
+        assert!(u64::from(plan.width_px) * u64::from(plan.height_px) <= u64::from(MAX_SIDE).pow(2));
+    }
+
+    #[test]
     fn file_raster_scale_changes_png_dimensions() {
-        let renderer = Renderer::new();
+        let renderer = Renderer::new().unwrap();
         let one = renderer
             .raster_with_scale(FLOWCHART, RasterFormat::Png, 1.0)
             .unwrap();
@@ -377,7 +412,7 @@ mod tests {
 
     #[test]
     fn preview_and_export_png_keep_a_transparent_background() {
-        let renderer = Renderer::new();
+        let renderer = Renderer::new().unwrap();
         let preview = renderer.png(FLOWCHART, 640, 480, 1.0).unwrap();
         let exported = renderer.raster(FLOWCHART, RasterFormat::Png).unwrap();
 
@@ -388,12 +423,34 @@ mod tests {
             let info = reader.next_frame(&mut buf).unwrap();
             assert_eq!(info.color_type, png::ColorType::Rgba);
             assert_eq!(buf[3], 0, "expected a transparent corner");
+            // Flowchart labels, unlike bodies, borders and edges, use Dawn's text ink.
+            assert!(
+                buf[..info.buffer_size()]
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&[0x57, 0x52, 0x79, 255]),
+                "expected visible native label ink"
+            );
         }
     }
 
     #[test]
+    fn preview_fits_natural_geometry_larger_than_the_allocation_limit() {
+        let nodes = (0..64).map(|n| format!("n{n}")).collect::<Vec<_>>();
+        let source = format!("flowchart LR\n{}\n", nodes.join(" --> "));
+        let renderer = Renderer::new().unwrap();
+        let doc = renderer
+            .document(&source, PREVIEW_DIAGRAM_ID.into())
+            .unwrap();
+        let plan = svg_raster_plan(doc.sealed_svg(), &raster_options()).unwrap();
+        assert!(plan.requested_width_px > f64::from(MAX_SIDE));
+        let png = renderer.png(&source, 640, 480, 1.0).unwrap();
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 610);
+    }
+
+    #[test]
     fn zoom_enlarges_the_rendered_png() {
-        let renderer = Renderer::new();
+        let renderer = Renderer::new().unwrap();
         let fit = renderer.png(FLOWCHART, 640, 480, 1.0).unwrap();
         let zoomed = renderer.png(FLOWCHART, 640, 480, 2.0).unwrap();
         let dims = |png: &[u8]| {
@@ -414,6 +471,7 @@ mod tests {
     #[test]
     fn renders_bom_prefixed_svg() {
         let svg = Renderer::new()
+            .unwrap()
             .svg(&format!("\u{feff}{FLOWCHART}"))
             .unwrap();
         assert!(svg.starts_with("<svg"), "{svg}");
@@ -422,6 +480,7 @@ mod tests {
     #[test]
     fn renders_bom_prefixed_png() {
         let png = Renderer::new()
+            .unwrap()
             .png(&format!("\u{feff}{FLOWCHART}"), 640, 480, 1.0)
             .unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
@@ -429,6 +488,6 @@ mod tests {
 
     #[test]
     fn rejects_non_diagrams() {
-        assert!(Renderer::new().svg("not Mermaid").is_err());
+        assert!(Renderer::new().unwrap().svg("not Mermaid").is_err());
     }
 }
